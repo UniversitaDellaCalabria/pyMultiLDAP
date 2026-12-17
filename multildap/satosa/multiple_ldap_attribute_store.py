@@ -12,7 +12,6 @@ from satosa.micro_services.base import ResponseMicroService
 from satosa.response import Redirect
 from satosa.exception import SATOSAError
 
-import copy
 import importlib.util as importlib_util
 import logging
 
@@ -48,7 +47,27 @@ class MultiLdapAttributeStore(ResponseMicroService):
             logger.info(msg)
 
 
+    def _entry_priority(self, dn):
+        """
+        Lower index in branch_priority = higher priority.
+        Higher priority entries are processed LAST, so that they win
+        on single-valued attributes (eduPersonPrincipalName, uid, mail, ...).
+        """
+        priority = self.config.get('branch_priority', [])
+        dn = dn.lower()
+        for index, branch in enumerate(priority):
+            if branch.lower() in dn:
+                return -index
+        return -len(priority)
+
+
     def process(self, context, data):
+
+        only_backends = self.config.get('only_backends')
+        if only_backends and getattr(context, 'target_backend', None) not in only_backends:
+            logger.debug("MultiLdapAttributeStore skipped for backend {}".format(
+                getattr(context, 'target_backend', None)))
+            return ResponseMicroService.process(self, context, data)
 
         # Use cache in mongoDB with cache duration of 5min
         #if self.attributes and self.config.get('attributes_cache', None):
@@ -81,18 +100,37 @@ class MultiLdapAttributeStore(ResponseMicroService):
             msg = "MultiLdapAttributeStore matches on {}".format(search_attr)
             logger.info(msg)
 
-            attributes = {}
-            for k,v in identity.items():
-                k = k.lower()
-                if k not in attributes:
-                    attributes[k] = v
-                    msg = "MultiLdapAttributeStore created: {}".format([e for e in v.keys()])
-                    logger.debug(msg)
-                # TODO: check this update
-                elif k in attributes:
-                    attributes[k].update(v)
+            # ~ attributes = {}
+            # ~ for k,v in identity.items():
+                # ~ k = k.lower()
+                # ~ if k not in attributes:
+                    # ~ attributes[k] = v
+                    # ~ msg = "MultiLdapAttributeStore created: {}".format([e for e in v.keys()])
+                    # ~ logger.debug(msg)
+                # ~ # TODO: check this update
+                # ~ elif k in attributes:
+                    # ~ attributes[k].update(v)
 
-                data.attributes.update(copy.copy(attributes[k]))
-                logger.debug( ''.format(data.attributes))
+                # ~ data.attributes.update(copy.copy(attributes[k]))
+                # ~ logger.debug( ''.format(data.attributes))
+
+            merge_attrs = {a.lower() for a in self.config.get('merge_attributes', [])}
+            attr_map = {k.lower(): v for k, v in self.config.get('attribute_map', {}).items()}
+
+            for dn in sorted(identity, key=self._entry_priority):
+                entry = identity[dn]
+                logger.debug("MultiLdapAttributeStore created: {} {}".format(dn, list(entry.keys())))
+                for attr, values in entry.items():
+                    lattr = attr.lower()
+                    # LDAP name -> SATOSA internal name (lookup is case-sensitive)
+                    key = attr_map.get(lattr, lattr)
+                    values = [values] if isinstance(values, str) else list(values)
+                    current = data.attributes.get(key)
+                    if lattr in merge_attrs and current:
+                        # merge multi-valued attributes across entries (e.g. studenti + personale)
+                        current = [current] if isinstance(current, str) else list(current)
+                        data.attributes[key] = current + [v for v in values if v not in current]
+                    else:
+                        data.attributes[key] = values
 
         return ResponseMicroService.process(self, context, data)
